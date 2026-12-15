@@ -59,18 +59,17 @@ otelCollector:
       enabled: false
   # OpenTelemetry Collector pipeline configuration
   config:
-    # Exporters define where telemetry data is sent
+    # Exporters define where telemetry data is sent.
+    # Component names follow the Collector >= 0.144 naming (otlp_http, not otlphttp).
     exporters:
       # OTLP HTTP exporter to send logs to Loki
-      otlphttp/loki:
+      otlp_http/loki:
         endpoint: http://loki:3100/otlp
-        tls:
-          insecure: true
       # OTLP HTTP exporter to send metrics to Mimir
-      otlphttp/mimir:
+      otlp_http/mimir:
         endpoint: http://mimir-gateway/otlp
       # OTLP HTTP exporter to send traces to Tempo
-      otlphttp/tempo:
+      otlp_http/tempo:
         endpoint: http://tempo:4318
     # Extensions provide additional capabilities like health checks
     extensions:
@@ -109,30 +108,36 @@ otelCollector:
     # Service defines the telemetry pipelines
     service:
       telemetry: {}
-      # Pipelines connect receivers, processors, and exporters
+      # Pipelines connect receivers, processors, and exporters.
+      # memory_limiter must be the first processor so it can refuse data before it is buffered.
+      # Presets (e.g. kubernetesAttributes, logsCollection) add their processors/receivers to these lists.
       pipelines:
-        # Logs pipeline: OTLP -> batch -> Loki
+        # Logs pipeline: OTLP -> memory_limiter -> batch -> Loki
         logs:
           exporters:
-            - otlphttp/loki
+            - otlp_http/loki
           processors:
-            - batch
             - memory_limiter
+            - batch
           receivers:
             - otlp
-        # Metrics pipeline: OTLP -> batch -> Mimir
+        # Metrics pipeline: OTLP -> memory_limiter -> batch -> Mimir
         metrics:
           exporters:
-            - otlphttp/mimir
+            - otlp_http/mimir
           processors:
+            - memory_limiter
             - batch
           receivers:
             - otlp
-        # Traces pipeline: OTLP -> batch -> Tempo
+        # Traces pipeline: OTLP -> memory_limiter -> batch -> Tempo
+        # Note: when used as a subchart, setting a pipeline to null does not remove it; to drop
+        # traces without Tempo, point this pipeline at the "debug" exporter instead.
         traces:
           exporters:
-            - otlphttp/tempo
+            - otlp_http/tempo
           processors:
+            - memory_limiter
             - batch
           receivers:
             - otlp
@@ -177,11 +182,15 @@ otelCollector:
       containerPort: 8888
       servicePort: 8888
       protocol: TCP
-  # Resource requests and limits for the collector pod
+  # Resource requests and limits for the collector pod (one pod per node in daemonset mode).
+  # Without requests, Kubernetes would reserve the full limits on every node.
   resources:
+    requests:
+      cpu: 200m
+      memory: 512Mi
     limits:
-      cpu: 2000m
-      memory: 4Gi
+      cpu: 1000m
+      memory: 2Gi
   # Liveness probe configuration to restart unhealthy pods
   livenessProbe:
     timeoutSeconds: 10
@@ -267,9 +276,6 @@ loki:
     # Pattern ingester extracts patterns from logs automatically
     pattern_ingester:
       enabled: true
-    # Ruler evaluates recording and alerting rules based on log data
-    ruler:
-      enable_api: true
     # Querier executes LogQL queries
     querier:
       # Maximum concurrent queries
@@ -349,6 +355,12 @@ mimir:
     dnsNamespace: kube-system
     # Kubernetes cluster domain suffix
     clusterDomain: cluster.local
+    # S3 credentials for the object store (SeaweedFS by default), exposed to every Mimir pod as env vars
+    # and referenced in structuredConfig below as ${admin_access_key_id} / ${admin_secret_access_key}.
+    # The Secret must exist before installing; see README "Object storage credentials".
+    extraEnvFrom:
+      - secretRef:
+          name: lgtm-s3-credentials
   # Image configuration for Mimir
   image:
     # Image pull secrets for accessing private container registries
@@ -360,24 +372,36 @@ mimir:
     structuredConfig:
       # When false, Mimir behaves like "single-tenant". You don't need X-Scope-OrgID, and everything is treated as one tenant.
       multitenancy_enabled: false
+      # Object storage shared by ALL Mimir components. Mimir runs as separate pods (ingester,
+      # store-gateway, compactor, ...), each with its own volume, so a "filesystem" backend would give
+      # each pod a private bucket: the store-gateway would never see the ingester's blocks and data
+      # older than ~13h could not be queried. The bundled SeaweedFS (seaweedfs.*) provides the S3 API.
+      # To use an external S3-compatible store instead, change the endpoint/credentials here and set
+      # seaweedfs.enabled=false.
+      common:
+        storage:
+          backend: s3
+          s3:
+            endpoint: seaweedfs-all-in-one:8333
+            insecure: true
+            bucket_lookup_type: path
+            access_key_id: ${admin_access_key_id}
+            secret_access_key: ${admin_secret_access_key}
       # This defines where long-term blocks are stored (the "object store" in Mimir terms).
-      # backend: filesystem is OK for dev/single-node and quick demos, but can be fragile for production.
       blocks_storage:
-        # Use local filesystem as storage backend (alternative: s3, gcs, azure)
-        backend: filesystem
+        backend: s3
+        s3:
+          bucket_name: mimir-blocks
         bucket_store:
           # Used by components that sync blocks from the "bucket" (store-gateway, querier).
           # Local directory used as a cache / sync working area.
           sync_dir: /data/tsdb-sync
-        filesystem:
-          # Root directory where blocks (and bucket-like layout) live when backend=filesystem.
-          dir: /data/tsdb
         tsdb:
           # Directory where the ingester writes the active TSDB head (WAL + head chunks).
           # This should be on persistent storage for durability across restarts.
           dir: /data/tsdb-head
       # Compactor downloads blocks, compacts them, applies retention, and uploads back.
-      # With filesystem backend, it reads/writes on the local filesystem bucket dirs.
+      # Retention is set with limits.compactor_blocks_retention_period (default 0 = keep forever).
       compactor:
         # Working directory for compaction operations
         data_dir: /data/compactor
@@ -431,15 +455,16 @@ mimir:
       ruler:
         # Directory inside the ruler pod where rules are staged/loaded.
         rule_path: /data/ruler
-      # Where rule files are stored persistently.
-      # filesystem backend means rules live on the pod's attached PV.
-      # Good for simple setups; for HA, usually use object storage.
+      # Where recording/alerting rule groups are stored (object storage, shared by all rulers).
       ruler_storage:
-        backend: filesystem
-        filesystem:
-          # Directory where ruler configuration files are stored
-          # Directory where ruler configuration files are stored
-          dir: /data/rules
+        backend: s3
+        s3:
+          bucket_name: mimir-ruler
+      # Where Alertmanager configurations and state are stored.
+      alertmanager_storage:
+        backend: s3
+        s3:
+          bucket_name: mimir-alertmanager
   # Alertmanager component handles alert routing and notifications
   alertmanager:
     enabled: true
@@ -501,8 +526,7 @@ mimir:
       requests:
         cpu: 100m
         memory: 128Mi
-  # Ruler evaluates recording and alerting rules
-  # Ruler evaluates recording and alerting rules
+  # Ruler evaluates recording and alerting rules (rules are stored in object storage, see ruler_storage)
   ruler:
     enabled: true
     # If you run multiple rulers, you need sharding/coordination to avoid duplicate eval.
@@ -512,14 +536,6 @@ mimir:
       requests:
         cpu: 100m
         memory: 128Mi
-    # Persistent storage for ruler state and rule files
-    persistentVolume:
-      enabled: true
-      name: storage
-      size: 5Gi
-      # If defined, storageClassName: <storageClass>
-      # If undefined (the default) or set to null, no storageClassName spec is set, choosing the default provisioner.
-      # storageClass: ""
   # Querier executes PromQL queries against ingesters and store-gateways
   querier:
     enabled: true
@@ -596,7 +612,7 @@ mimir:
       config:
         # Disable IPv6 support in nginx configuration
         enableIPv6: false
-  # MinIO object storage (disabled, using filesystem backend)
+  # The chart's bundled MinIO is disabled; object storage is provided by SeaweedFS (seaweedfs.*)
   minio:
     enabled: false
   # Chart can deploy Kafka (for ingest storage pipeline). Disabled since ingest_storage.enabled=false.
@@ -636,8 +652,6 @@ tempo:
       limits:
         cpu: 2000m
         memory: 6Gi
-    # Memory ballast helps stabilize Go garbage collection
-    memBallastSizeMbs: 1024
     # Single-tenant mode (no X-Scope-OrgID required/used)
     multitenancyEnabled: false
     # Sends anonymous usage stats to Grafana Labs
@@ -648,9 +662,10 @@ tempo:
       enabled: true
       # Where generated metrics are remote-written (Mimir ingest endpoint)
       remoteWriteUrl: "http://mimir-gateway/api/v1/push"
-      # WAL storage for the metrics generator (local buffering before remote_write)
+      # WAL storage for the metrics generator (local buffering before remote_write).
+      # Kept on the persistent volume (/var/tempo) so buffered metrics survive a restart.
       storage:
-        path: /tmp/tempo/
+        path: /var/tempo/metrics
         # Prometheus remote_write configuration (Tempo forwards generated metrics here)
         remote_write:
           - url: "http://mimir-gateway/api/v1/push"
@@ -720,112 +735,36 @@ grafana:
     # If undefined (the default) or set to null, no storageClassName spec is set, choosing the default provisioner.
     # storageClassName: ""
   # ---------------------------------------------------------------------------
-  # Dashboard provisioning
-  # The umbrella chart ships one built-in dashboard (QLACK Observability Overview).
-  # It is loaded via a ConfigMap that is created by helm/templates/grafana-dashboards-configmap.yaml.
-  # To disable the built-in dashboard entirely, set:
-  #   grafana.dashboards.qlackOverview.enabled: false
+  # Datasources and the built-in dashboard
+  # The umbrella chart renders the Grafana provisioning files itself
+  # (helm/templates/grafana-provisioning-configmap.yaml), so they follow loki/mimir/tempo.enabled:
+  #   - datasources.yaml : Loki, Prometheus (Mimir) and Tempo datasources for the enabled backends
+  #   - dashboards.yaml  : the "qlack" dashboard provider (empty when qlackDashboard.enabled=false)
+  # The dashboard JSON comes from helm/templates/grafana-dashboards-configmap.yaml.
+  # Extra datasources can still be added with grafana.datasources (standard Grafana chart value).
   # ---------------------------------------------------------------------------
-  # Provider tells Grafana to look for .json files under a specific folder on disk.
-  dashboardProviders:
-    dashboardproviders.yaml:
-      apiVersion: 1
-      providers:
-        - name: qlack
-          orgId: 1
-          folder: "QLACK"
-          type: file
-          disableDeletion: false
-          editable: true
-          options:
-            path: /var/lib/grafana/dashboards/qlack
-  # Maps the provider name above ("qlack") to the ConfigMap that contains the JSON files.
-  # The ConfigMap is created by helm/templates/grafana-dashboards-configmap.yaml.
-  dashboardsConfigMaps:
-    qlack: "qlack-lgtm-dashboards"
+  extraConfigmapMounts:
+    - name: qlack-lgtm-datasources
+      configMap: qlack-lgtm-grafana-provisioning
+      mountPath: /etc/grafana/provisioning/datasources/qlack-lgtm.yaml
+      subPath: datasources.yaml
+      readOnly: true
+    - name: qlack-lgtm-dashboard-provider
+      configMap: qlack-lgtm-grafana-provisioning
+      mountPath: /etc/grafana/provisioning/dashboards/qlack-lgtm.yaml
+      subPath: dashboards.yaml
+      readOnly: true
+    - name: qlack-lgtm-dashboards
+      configMap: qlack-lgtm-dashboards
+      mountPath: /var/lib/grafana/dashboards/qlack
+      readOnly: true
+      # The ConfigMap is not created when qlackDashboard.enabled=false
+      optional: true
   # Set the QLACK Overview dashboard as the default home dashboard shown after login.
+  # Remove this when qlackDashboard.enabled=false.
   grafana.ini:
     dashboards:
       default_home_dashboard_path: /var/lib/grafana/dashboards/qlack/qlack-overview.json
-  # Datasource configurations that are automatically provisioned on Grafana startup
-  datasources:
-    datasources.yaml:
-      apiVersion: 1
-      datasources:
-        # Loki datasource configuration for log aggregation and querying
-        - uid: ef2aue8atucjkb
-          orgId: 1
-          name: Loki
-          type: loki
-          # proxy means Grafana server proxies requests (vs browser making direct requests)
-          access: proxy
-          # Internal Kubernetes service URL for Loki
-          url: http://loki:3100
-          basicAuth: false
-          isDefault: false
-          # Allow users to edit this datasource in Grafana UI
-          editable: true
-          jsonData:
-            # Maximum number of log lines to display in query results
-            maxLines: 1000
-            # Custom HTTP header for multi-tenancy (if needed)
-            httpHeaderName1: X-Scope-OrgID
-          secureJsonData:
-            # Value for the custom HTTP header (default tenant)
-            httpHeaderValue1: default
-        # Prometheus/Mimir datasource configuration for metrics storage and querying
-        - uid: df2audk1iccg0e
-          orgId: 1
-          name: Prometheus
-          type: prometheus
-          access: proxy
-          # Mimir gateway endpoint that provides Prometheus-compatible API
-          url: http://mimir-gateway/prometheus
-          basicAuth: false
-          # Set as default datasource for Grafana dashboards
-          isDefault: true
-          editable: true
-          jsonData:
-            # Use POST for queries (better for large queries)
-            httpMethod: POST
-            # Specify that this is a Mimir backend (not standard Prometheus)
-            prometheusType: Mimir
-            prometheusVersion: 2.9.0
-        # Tempo datasource configuration for distributed tracing
-        - uid: af2auf35sokxsc
-          orgId: 1
-          name: Tempo
-          type: tempo
-          access: proxy
-          # Internal Kubernetes service URL for Tempo
-          url: http://tempo:3200
-          basicAuth: false
-          isDefault: false
-          editable: true
-          jsonData:
-            # Configuration for correlating traces with logs in Loki
-            tracesToLogsV2:
-              # Reference to Loki datasource UID
-              datasourceUid: ef2aue8atucjkb
-              # Time range adjustment to find related logs before trace span start
-              spanStartTimeShift: "-1h"
-              # Time range adjustment to find related logs after trace span end
-              spanEndTimeShift: "1h"
-              # Whether to filter logs by trace ID
-              filterByTraceID: false
-              # Whether to filter logs by span ID
-              filterBySpanID: false
-            # Configuration for correlating traces with metrics in Mimir/Prometheus
-            tracesToMetrics:
-              # Reference to Prometheus/Mimir datasource UID
-              datasourceUid: df2audk1iccg0e
-            # Service map visualization using metrics from traces
-            serviceMap:
-              # Reference to Prometheus/Mimir datasource UID for service map data
-              datasourceUid: df2audk1iccg0e
-            # Node graph visualization for trace relationships
-            nodeGraph:
-              enabled: true
   # Ingress configuration for external access to Grafana
   ingress:
     # Disabled by default for public/generic installs. Enable and set your own host/TLS values if needed.
@@ -863,51 +802,67 @@ grafana:
     requests:
       cpu: 100m
       memory: 128Mi
-  # Init containers that run before Grafana starts
-  # This ensures all backend datasources are ready before Grafana attempts to connect
-  extraInitContainers:
-    - name: wait-for-observability-stack
-      # Lightweight curl image for health checks
-      image: curlimages/curl:8.10.1
-      imagePullPolicy: IfNotPresent
-      command:
-        - /bin/sh
-        - -c
-        - |
-          set -eu
-
-          # Wait for Loki to be ready
-          echo "[wait] Checking Loki..."
-          until curl -sS http://loki:3100/ready > /dev/null; do
-            echo "[wait] Loki not ready yet, sleeping 5s"
-            sleep 5
-          done
-          echo "[wait] Loki is ready."
-
-          # Wait for Mimir to be ready
-          echo "[wait] Checking Mimir..."
-          # try query-frontend first because it's what Grafana will hit through /prometheus
-          until curl -sSf http://mimir-gateway > /dev/null; do
-            echo "[wait] Mimir not ready yet, sleeping 5s"
-            sleep 5
-          done
-          echo "[wait] Mimir is ready."
-
-          # Wait for Tempo to be ready
-          echo "[wait] Checking Tempo..."
-          # Tempo readiness endpoint is /ready on the HTTP/querier port, which in your config is exposed via Service on 3200
-          until curl -sSf http://tempo:3200/ready > /dev/null; do
-            echo "[wait] Tempo not ready yet, sleeping 5s"
-            sleep 5
-          done
-          echo "[wait] Tempo is ready."
-
-          echo "[wait] All backends are ready. Unblocking Grafana startup."
-      # Resource allocation for the init container
-      resources:
-        requests:
-          cpu: 50m
-          memory: 64Mi
-        limits:
-          cpu: 200m
-          memory: 128Mi
+##################################################
+# Built-in Grafana dashboard
+##################################################
+qlackDashboard:
+  # Ships the "QLACK OTEL-LGTM Observability Overview" dashboard (helm/files/dashboards/qlack-overview.json)
+  # into the "QLACK" folder. When false, also remove grafana."grafana.ini".dashboards.default_home_dashboard_path.
+  enabled: true
+##################################################
+# SeaweedFS (S3-compatible object storage for Mimir)
+##################################################
+seaweedfs:
+  # Enable or disable the bundled object store. Disable it only if Mimir points to an external
+  # S3-compatible store (mimir.mimir.structuredConfig.common.storage.s3).
+  enabled: true
+  # Fixed resource names: Mimir connects to "seaweedfs-all-in-one:8333".
+  fullnameOverride: seaweedfs
+  global:
+    # Kubernetes secrets used to authenticate with private container registries (comma separated names)
+    imagePullSecrets: ""
+  # All-in-one mode: master, volume server, filer and S3 gateway in ONE pod with ONE volume.
+  # The separate components of the chart are therefore disabled.
+  master:
+    enabled: false
+  volume:
+    enabled: false
+  filer:
+    enabled: false
+  allInOne:
+    enabled: true
+    s3:
+      enabled: true
+      # Require S3 credentials; identities come from s3.credentials below
+      enableAuth: true
+      # Bucket creation by the SeaweedFS chart is disabled: it is a post-install hook, which Helm --wait and
+      # Argo CD run only after all pods are Ready - and Mimir is not Ready before its buckets exist.
+      # The buckets are created by this chart's own Job instead, see seaweedfsBuckets below.
+      createBuckets: []
+    # Persistent storage for all objects (Mimir blocks, rules, alertmanager state)
+    data:
+      type: persistentVolumeClaim
+      size: 20Gi
+      # If null, the cluster's default StorageClass is used.
+      storageClass: null
+    resources:
+      requests:
+        cpu: 100m
+        memory: 256Mi
+      limits:
+        memory: 2Gi
+  # S3 identities. Both read their keys from the same pre-created Secret (see README
+  # "Object storage credentials"), so nothing secret is stored in values and the keys stay stable
+  # across "helm upgrade" / Argo CD syncs. Mimir uses the admin identity.
+  s3:
+    credentials:
+      admin:
+        existingSecret: lgtm-s3-credentials
+      read:
+        existingSecret: lgtm-s3-credentials
+# Buckets created in SeaweedFS by a regular Job (templates/seaweedfs-buckets-job.yaml) that runs with the
+# release. Must match the bucket_name values in mimir.mimir.structuredConfig.
+seaweedfsBuckets:
+  - mimir-blocks
+  - mimir-ruler
+  - mimir-alertmanager

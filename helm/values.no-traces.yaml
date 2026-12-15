@@ -1,0 +1,95 @@
+# qlack-lgtm override: metrics (Mimir) + logs (Loki) only, no traces (Tempo).
+# Use on top of values.yaml:
+#   helm upgrade --install qlack-lgtm ./helm -n lgtm --create-namespace -f helm/values.no-traces.yaml
+#
+# The collector DaemonSet collects from the cluster on its own:
+#   - pod stdout/stderr logs            (logsCollection preset, reads /var/log/pods on each node)
+#   - pod/container resource metrics    (kubeletMetrics preset, kubelet on each node)
+#   - node metrics                      (hostMetrics preset)
+#   - app /metrics endpoints            (prometheus/pods receiver, pods annotated prometheus.io/scrape=true)
+# Apps can still push OTLP logs/metrics to otel-collector:4317/4318.
+# Not collected: cluster-level object state (clusterMetrics) and Kubernetes events (kubernetesEvents);
+# those presets must run in a single-replica collector, not in this DaemonSet (would duplicate per node).
+#
+# The DaemonSet mounts hostPath volumes (/var/log/pods, host root read-only): the namespace must allow
+# privileged pods (e.g. label pod-security.kubernetes.io/enforce=privileged or exempt it in Rancher PSA).
+#
+# Grafana needs no override: the chart only provisions datasources for the enabled backends.
+# The object storage Secret for Mimir/SeaweedFS is still required (README "Object storage credentials").
+
+tempo:
+  enabled: false
+
+# RKE2 (Rancher) has no "kube-dns" Service; the nginx gateways resolve upstreams through CoreDNS by name.
+loki:
+  global:
+    dnsService: rke2-coredns-rke2-coredns
+mimir:
+  global:
+    dnsService: rke2-coredns-rke2-coredns
+
+otelCollector:
+  presets:
+    logsCollection:
+      enabled: true
+    kubeletMetrics:
+      enabled: true
+    hostMetrics:
+      enabled: true
+    kubernetesAttributes:
+      enabled: true
+  config:
+    receivers:
+      kubelet_stats:
+        # RKE2/K3s kubelet serving certs usually have no IP SAN -> TLS verify against node IP fails
+        insecure_skip_verify: true
+      # Scrape Prometheus endpoints of pods on THIS node that are annotated:
+      #   prometheus.io/scrape: "true"   prometheus.io/port: "8080"   prometheus.io/path: "/metrics" (optional)
+      prometheus/pods:
+        config:
+          scrape_configs:
+            - job_name: kubernetes-pods
+              scrape_interval: 30s
+              kubernetes_sd_configs:
+                - role: pod
+                  selectors:
+                    - role: pod
+                      field: spec.nodeName=${env:K8S_NODE_NAME}
+              relabel_configs:
+                - source_labels: [__meta_kubernetes_pod_annotation_prometheus_io_scrape]
+                  action: keep
+                  regex: "true"
+                - source_labels: [__meta_kubernetes_pod_phase]
+                  action: drop
+                  regex: Pending|Succeeded|Failed|Completed
+                - source_labels: [__meta_kubernetes_pod_annotation_prometheus_io_path]
+                  action: replace
+                  target_label: __metrics_path__
+                  regex: (.+)
+                - source_labels: [__address__, __meta_kubernetes_pod_annotation_prometheus_io_port]
+                  action: replace
+                  regex: ([^:]+)(?::\d+)?;(\d+)
+                  replacement: $$1:$$2
+                  target_label: __address__
+                - source_labels: [__meta_kubernetes_namespace]
+                  target_label: namespace
+                - source_labels: [__meta_kubernetes_pod_name]
+                  target_label: pod
+                - source_labels: [__meta_kubernetes_pod_container_name]
+                  target_label: container
+    service:
+      pipelines:
+        logs:
+          receivers: [otlp]                       # + file_log (added by logsCollection preset)
+          processors: [memory_limiter, batch]
+          exporters: [otlp_http/loki]
+        metrics:
+          receivers: [otlp, prometheus/pods]      # + kubelet_stats, host_metrics (added by presets)
+          processors: [memory_limiter, batch]
+          exporters: [otlp_http/mimir]
+        # The upstream collector chart re-adds a default traces pipeline even if set to null,
+        # so pin it to "accept OTLP and drop" (debug exporter = log a summary line, store nothing)
+        traces:
+          receivers: [otlp]
+          processors: [memory_limiter, batch]
+          exporters: [debug]
