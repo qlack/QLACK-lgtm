@@ -654,6 +654,8 @@ tempo:
         memory: 6Gi
     # Single-tenant mode (no X-Scope-OrgID required/used)
     multitenancyEnabled: false
+    # Streaming over HTTP (stream_over_http_enabled), used by Grafana's Tempo datasource for TraceQL search
+    streamOverHttpEnabled: true
     # Sends anonymous usage stats to Grafana Labs
     reportingEnabled: false
     # Metrics generator creates metrics from trace spans

@@ -63,6 +63,8 @@ The format is inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0
 ### Fixed
 - `grafana.admin.create: true` with an empty `grafana.admin.existingSecret`
   rendered a Secret without a name; it now fails with a clear message.
+- Tempo `stream_over_http_enabled` is on, as Grafana's Tempo datasource streams
+  TraceQL search results.
 
 ### Upgrade notes
 - Create the `lgtm-s3-credentials` Secret before upgrading (see README
