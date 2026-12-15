@@ -305,6 +305,9 @@ otelCollector:
 
 Grafana's Tempo datasource is removed automatically.
 
+> Grafana reads its provisioned datasources only at startup. After enabling or disabling Loki, Mimir or Tempo on
+> an existing installation, restart Grafana: `kubectl -n <namespace> rollout restart deploy/<release>-grafana`.
+
 ## Configuring the StorageClass
 
 By default every persistent volume (Loki, Mimir, SeaweedFS, Tempo and Grafana) is

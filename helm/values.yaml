@@ -88,6 +88,14 @@ otelCollector:
         check_interval: 5s
         limit_percentage: 80
         spike_limit_percentage: 25
+      # Adds the collector's node name to metrics that carry none (host metrics). In daemonset mode everything a
+      # collector receives comes from its own node; without this, the host metrics of all nodes end up in the
+      # same Mimir series and are rejected as out-of-order. "insert" keeps a k8s.node.name that is already set.
+      resource/node:
+        attributes:
+          - key: k8s.node.name
+            value: ${env:K8S_NODE_NAME}
+            action: insert
     # Receivers define how telemetry data is ingested
     receivers:
       # Jaeger receiver for Jaeger-format traces (legacy)
@@ -121,12 +129,13 @@ otelCollector:
             - batch
           receivers:
             - otlp
-        # Metrics pipeline: OTLP -> memory_limiter -> batch -> Mimir
+        # Metrics pipeline: OTLP -> memory_limiter -> resource/node -> batch -> Mimir
         metrics:
           exporters:
             - otlp_http/mimir
           processors:
             - memory_limiter
+            - resource/node
             - batch
           receivers:
             - otlp
@@ -372,6 +381,10 @@ mimir:
     structuredConfig:
       # When false, Mimir behaves like "single-tenant". You don't need X-Scope-OrgID, and everything is treated as one tenant.
       multitenancy_enabled: false
+      limits:
+        # OTLP resource attributes that become labels on every series. Without them, metrics collected by the
+        # collector presets (kubelet, host) from different pods/nodes have identical labels and collide.
+        promote_otel_resource_attributes: "k8s.cluster.name,k8s.namespace.name,k8s.node.name,k8s.pod.name,k8s.container.name,k8s.deployment.name,k8s.statefulset.name,k8s.daemonset.name"
       # Object storage shared by ALL Mimir components. Mimir runs as separate pods (ingester,
       # store-gateway, compactor, ...), each with its own volume, so a "filesystem" backend would give
       # each pod a private bucket: the store-gateway would never see the ingester's blocks and data
@@ -654,6 +667,8 @@ tempo:
         memory: 6Gi
     # Single-tenant mode (no X-Scope-OrgID required/used)
     multitenancyEnabled: false
+    # Streaming over HTTP (stream_over_http_enabled), used by Grafana's Tempo datasource for TraceQL search
+    streamOverHttpEnabled: true
     # Sends anonymous usage stats to Grafana Labs
     reportingEnabled: false
     # Metrics generator creates metrics from trace spans
