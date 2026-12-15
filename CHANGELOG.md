@@ -9,7 +9,10 @@ The format is inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0
 ### Added
 - SeaweedFS (`seaweedfs` 4.58.0, all-in-one mode: one pod, one volume) as the
   S3-compatible object store for Mimir. Buckets `mimir-blocks`, `mimir-ruler`
-  and `mimir-alertmanager` are created by the SeaweedFS hook Job.
+  and `mimir-alertmanager` are created by the Job `qlack-lgtm-create-buckets-<version>`
+  (`seaweedfsBuckets`). It is a regular Job, not the SeaweedFS post-install hook:
+  `helm install --wait` and Argo CD run post-install hooks only after every pod is
+  Ready, and Mimir cannot become Ready before its buckets exist.
 - Template `grafana-provisioning-configmap.yaml`: Grafana datasources and the
   dashboard provider are rendered by this chart and mounted through
   `grafana.extraConfigmapMounts`. Datasources (and the Tempo trace links) are

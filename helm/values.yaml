@@ -835,11 +835,10 @@ seaweedfs:
       enabled: true
       # Require S3 credentials; identities come from s3.credentials below
       enableAuth: true
-      # Buckets created by a post-install/post-upgrade hook Job (must match mimir structuredConfig)
-      createBuckets:
-        - name: mimir-blocks
-        - name: mimir-ruler
-        - name: mimir-alertmanager
+      # Bucket creation by the SeaweedFS chart is disabled: it is a post-install hook, which Helm --wait and
+      # Argo CD run only after all pods are Ready - and Mimir is not Ready before its buckets exist.
+      # The buckets are created by this chart's own Job instead, see seaweedfsBuckets below.
+      createBuckets: []
     # Persistent storage for all objects (Mimir blocks, rules, alertmanager state)
     data:
       type: persistentVolumeClaim
@@ -861,3 +860,9 @@ seaweedfs:
         existingSecret: lgtm-s3-credentials
       read:
         existingSecret: lgtm-s3-credentials
+# Buckets created in SeaweedFS by a regular Job (templates/seaweedfs-buckets-job.yaml) that runs with the
+# release. Must match the bucket_name values in mimir.mimir.structuredConfig.
+seaweedfsBuckets:
+  - mimir-blocks
+  - mimir-ruler
+  - mimir-alertmanager

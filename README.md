@@ -188,7 +188,8 @@ helm upgrade --install qlack-lgtm ./helm \
 Use the Git repository as the chart source (`path: helm`, `targetRevision: <tag>`) and your values file as a second
 source. Argo CD renders the chart with `helm template`, so:
 
-- Helm hooks run as Argo CD sync hooks (SeaweedFS creates its buckets in a post-sync Job).
+- The Mimir buckets are created by a regular Job (`qlack-lgtm-create-buckets-<chart version>`), not by a hook, so
+  the first sync does not wait on itself.
 - `helm test` hooks (Mimir smoke test, Grafana test) are not run.
 - Create the Secrets referenced by the values before the first sync.
 
@@ -388,6 +389,7 @@ The full configuration lives in [`helm/values.yaml`](./helm/values.yaml). The ta
 | `mimir.mimir.structuredConfig.common.storage.s3.endpoint` | `seaweedfs-all-in-one:8333` | The bundled SeaweedFS |
 | `seaweedfs.enabled` | `true` | Bundled S3-compatible object store for Mimir |
 | `seaweedfs.allInOne.data.size` | `20Gi` | Holds all Mimir blocks |
+| `seaweedfsBuckets` | `[mimir-blocks, mimir-ruler, mimir-alertmanager]` | Created by the Job `qlack-lgtm-create-buckets-<version>` |
 | `tempo.enabled` | `true` | Tempo enabled |
 | `tempo.tempo.storage.trace.backend` | `local` | Local trace storage |
 | `tempo.tempo.metricsGenerator.enabled` | `true` | Tempo generates span metrics and service graph metrics |
@@ -512,7 +514,9 @@ mimir:
 
 - Check that the Secret `lgtm-s3-credentials` exists in the release namespace before the pods start
   (Mimir reads it as environment variables at container start).
-- The buckets are created by the SeaweedFS hook Job `<release>-bucket-hook` after install/upgrade; check its logs.
+- The buckets are created by the Job `qlack-lgtm-create-buckets-<chart version>`, which runs with the release
+  (`kubectl -n lgtm logs job/qlack-lgtm-create-buckets-0-1-0`). Mimir pods that use object storage restart until it
+  has finished; that is expected during the first minutes of an install.
 
 ## Upgrading from 0.0.x
 
