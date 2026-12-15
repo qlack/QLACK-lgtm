@@ -1,33 +1,42 @@
 apiVersion: v2
 name: qlack-lgtm
-description: A Helm chart that installs QLACK LGTM components including OpenTelemetry Collector, Grafana Loki, Grafana Mimir, Grafana Tempo, and Grafana for monitoring and visualization.
+description: A Helm chart that installs QLACK LGTM components including OpenTelemetry Collector, Grafana Loki, Grafana Mimir (with SeaweedFS object storage), Grafana Tempo, and Grafana for monitoring and visualization.
 type: application
-version: 0.0.4 # This is the version of the Helm chart itself. It should be incremented whenever there are changes to the chart, such as updates to dependencies or configuration.
-appVersion: "0.0.4" # This is the version of the application being deployed. It should be updated to reflect the version of QLACK LGTM that is being installed.
+version: 0.1.0 # This is the version of the Helm chart itself. It should be incremented whenever there are changes to the chart, such as updates to dependencies or configuration.
+appVersion: "0.1.0" # This is the version of the application being deployed. It should be updated to reflect the version of QLACK LGTM that is being installed.
+# Mimir (mimir-distributed >= 6.1) supports Kubernetes 1.32 and newer.
+kubeVersion: ">=1.32.0-0"
 maintainers:
   - name: European Dynamics SA
     url: https://www.eurodyn.com
 
 dependencies:
     - name: opentelemetry-collector
-      version: "0.158.0"
+      version: "0.185.0"
       repository: "https://open-telemetry.github.io/opentelemetry-helm-charts"
       alias: otelCollector
       condition: otelCollector.enabled
     - name: loki
-      version: "16.0.0"
+      version: "22.1.1"
       repository: "oci://ghcr.io/grafana-community/helm-charts"
       condition: loki.enabled
+    # mimir-distributed 6.3.0 is announced as the last release published by Grafana Labs;
+    # later versions move to oci://ghcr.io/grafana-community/helm-charts.
     - name: mimir-distributed
-      version: "6.0.6"
+      version: "6.2.3"
       repository: "https://grafana.github.io/helm-charts"
       alias: mimir
       condition: mimir.enabled
     - name: tempo
-      version: "2.2.0"
+      version: "3.2.2"
       repository: "oci://ghcr.io/grafana-community/helm-charts"
       condition: tempo.enabled
     - name: grafana
-      version: "12.4.1"
+      version: "15.0.0"
       repository: "oci://ghcr.io/grafana-community/helm-charts"
       condition: grafana.enabled
+    # S3-compatible object storage for Mimir (blocks, ruler, alertmanager)
+    - name: seaweedfs
+      version: "4.58.0"
+      repository: "https://seaweedfs.github.io/seaweedfs/helm"
+      condition: seaweedfs.enabled

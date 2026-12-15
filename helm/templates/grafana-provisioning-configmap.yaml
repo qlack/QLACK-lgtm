@@ -1,0 +1,93 @@
+{{- /*
+Grafana provisioning files, mounted into Grafana through grafana.extraConfigmapMounts.
+Rendered here (not in grafana.datasources) so that the datasources follow loki/mimir/tempo.enabled.
+The datasource UIDs are referenced by files/dashboards/qlack-overview.json; do not change them.
+*/ -}}
+{{- if .Values.grafana.enabled }}
+{{- $loki := printf "http://%s:3100" (.Values.loki.fullnameOverride | default "loki") }}
+{{- $mimir := printf "http://%s-gateway/prometheus" (.Values.mimir.fullnameOverride | default "mimir") }}
+{{- $tempo := printf "http://%s:3200" (.Values.tempo.fullnameOverride | default "tempo") }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: qlack-lgtm-grafana-provisioning
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: qlack-lgtm-grafana-provisioning
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version }}
+data:
+  datasources.yaml: |
+    apiVersion: 1
+    datasources:
+    {{- if .Values.loki.enabled }}
+      # Loki: logs
+      - uid: ef2aue8atucjkb
+        orgId: 1
+        name: Loki
+        type: loki
+        access: proxy
+        url: {{ $loki }}
+        isDefault: false
+        editable: true
+        jsonData:
+          maxLines: 1000
+    {{- end }}
+    {{- if .Values.mimir.enabled }}
+      # Prometheus API of Mimir: metrics
+      - uid: df2audk1iccg0e
+        orgId: 1
+        name: Prometheus
+        type: prometheus
+        access: proxy
+        url: {{ $mimir }}
+        isDefault: true
+        editable: true
+        jsonData:
+          httpMethod: POST
+          prometheusType: Mimir
+          prometheusVersion: 2.9.0
+    {{- end }}
+    {{- if .Values.tempo.enabled }}
+      # Tempo: traces, linked to logs and metrics when those backends are enabled
+      - uid: af2auf35sokxsc
+        orgId: 1
+        name: Tempo
+        type: tempo
+        access: proxy
+        url: {{ $tempo }}
+        isDefault: false
+        editable: true
+        jsonData:
+          {{- if .Values.loki.enabled }}
+          tracesToLogsV2:
+            datasourceUid: ef2aue8atucjkb
+            spanStartTimeShift: "-1h"
+            spanEndTimeShift: "1h"
+            filterByTraceID: false
+            filterBySpanID: false
+          {{- end }}
+          {{- if .Values.mimir.enabled }}
+          tracesToMetrics:
+            datasourceUid: df2audk1iccg0e
+          serviceMap:
+            datasourceUid: df2audk1iccg0e
+          {{- end }}
+          nodeGraph:
+            enabled: true
+    {{- end }}
+  dashboards.yaml: |
+    apiVersion: 1
+    providers:
+    {{- if .Values.qlackDashboard.enabled }}
+      - name: qlack
+        orgId: 1
+        folder: "QLACK"
+        type: file
+        disableDeletion: false
+        editable: true
+        options:
+          path: /var/lib/grafana/dashboards/qlack
+    {{- else }} []
+    {{- end }}
+{{- end }}
